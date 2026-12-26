@@ -112,11 +112,17 @@ jobs:
           if (-not $match) { throw 'VERSION not found in CheckerBoard.h' }
           $version = $match.Matches[0].Groups[1].Value
 
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'Could not install Inno Setup' }
-          }
+          # Inno Setup 6.1.2 built the official installer. Newer releases change the
+          # wizard's look and icons, so do not use the copy preinstalled on the runner.
+          $download = "$env:RUNNER_TEMP\innosetup-6.1.2.exe"
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_1_2/innosetup-6.1.2.exe' -OutFile $download
+          $expected = 'a3ce1c40ef9c71a92691aaff0f413f530c8c9e3c766be481bc63ca7cc74e35e7'
+          if ((Get-FileHash $download).Hash -ne $expected) { throw 'Inno Setup checksum mismatch' }
+          $inno = "$env:RUNNER_TEMP\inno612"
+          $run = Start-Process $download -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$inno" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "Inno Setup install exited with $($run.ExitCode)" }
+          $iscc = "$inno\ISCC.exe"
+
           & $iscc /Qp "/DBits=${{ matrix.bits }}" "/DAppVersion=$version" "/DSourceDir=$PWD\dist\CheckerBoard" "/O$PWD\installer" setup\ci.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
 
