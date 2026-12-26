@@ -1,0 +1,122 @@
+name: Build CheckerBoard
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Ed Gilbert's endgame database driver. Cake will not load without egdb64.dll.
+  EGDB_REF: 612beed3cd88a75ea68f0d2cf53ae46e2b90b662
+
+jobs:
+  build:
+    name: Windows ${{ matrix.arch }}
+    # windows-2022 has Visual Studio 2022 (toolset v143).
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            platform: x64
+            exe: checkerboard64.exe
+            suffix: '64'
+          - arch: x86
+            platform: Win32
+            exe: checkerboard.exe
+            suffix: ''
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/checkout@v6
+        if: matrix.arch == 'x64'
+        with:
+          repository: eygilbert/egdb_8x8
+          ref: ${{ env.EGDB_REF }}
+          path: egdb_8x8
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          $projects = 'checkerboard.vcxproj', 'source\simplech.vcxproj', 'source\dama.vcxproj'
+          if ('${{ matrix.arch }}' -eq 'x64') { $projects += 'egdb_8x8\egdb\egdb.vcxproj' }
+          foreach ($p in $projects) {
+            # The projects ask for v145 (VS 2026); override it with v143.
+            & $msbuild $p /m /nologo /v:minimal /p:Configuration=Release /p:Platform=${{ matrix.platform }} /p:PlatformToolset=v143
+            if ($LASTEXITCODE -ne 0) { throw "Build failed: $p" }
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'dist\CheckerBoard'
+          New-Item -ItemType Directory -Force "$out\engines" | Out-Null
+
+          Copy-Item '${{ matrix.exe }}', help.htm, helpspanish.htm, nutshell.htm, cb_api_reference.htm, toolbar.bmp, 11_man_english.pdn, 11_man_italian.pdn $out
+          Copy-Item bmp, db, games, nutshellgif $out -Recurse
+          Copy-Item 'engines\simplech${{ matrix.suffix }}.dll', 'engines\dama${{ matrix.suffix }}.dll', source\simplechhelp.htm, source\damahelp.htm "$out\engines"
+
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            foreach ($line in Get-Content third_party\cake\SHA256SUMS) {
+              $hash, $name = $line -split '\s+', 2
+              if ((Get-FileHash "third_party\cake\$name").Hash -ne $hash) { throw "Checksum mismatch: $name" }
+            }
+            Copy-Item third_party\cake\cake_189k.dll, third_party\cake\book.bin, third_party\cake\cake189.htm "$out\engines"
+            # A fresh install of CheckerBoard loads cake64.dll by default.
+            Copy-Item third_party\cake\cake_189k.dll "$out\engines\cake64.dll"
+            Copy-Item egdb_8x8\egdb64.dll $out
+            Copy-Item egdb_8x8\LICENSE_1_0.txt "$out\egdb_LICENSE.txt"
+          }
+
+      - name: Check that Cake loads
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Native -Name Kernel -MemberDefinition @'
+          [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+          public static extern IntPtr LoadLibrary(string path);
+          [DllImport("kernel32", CharSet=CharSet.Ansi)]
+          public static extern IntPtr GetProcAddress(IntPtr module, string name);
+          '@
+          $root = Resolve-Path dist\CheckerBoard
+          foreach ($dll in "$root\egdb64.dll", "$root\engines\cake_189k.dll") {
+            $handle = [Native.Kernel]::LoadLibrary($dll)
+            if ($handle -eq [IntPtr]::Zero) { throw "Cannot load $dll" }
+          }
+          if ([Native.Kernel]::GetProcAddress($handle, 'getmove') -eq [IntPtr]::Zero) { throw 'getmove is missing' }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: CheckerBoard-windows-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: Zip and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for dir in artifacts/*; do
+            (cd "$dir" && zip -qr "../../$(basename "$dir").zip" .)
+          done
+          gh release create "$GITHUB_REF_NAME" ./*.zip --repo "$GITHUB_REPOSITORY" --generate-notes
