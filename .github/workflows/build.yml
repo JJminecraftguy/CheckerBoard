@@ -24,10 +24,12 @@ jobs:
       matrix:
         include:
           - arch: x64
+            bits: '64'
             platform: x64
             exe: checkerboard64.exe
             suffix: '64'
           - arch: x86
+            bits: '32'
             platform: Win32
             exe: checkerboard.exe
             suffix: ''
@@ -62,14 +64,21 @@ jobs:
           New-Item -ItemType Directory -Force "$out\engines" | Out-Null
 
           Copy-Item '${{ matrix.exe }}', help.htm, helpspanish.htm, nutshell.htm, cb_api_reference.htm, toolbar.bmp, 11_man_english.pdn, 11_man_italian.pdn $out
-          Copy-Item bmp, db, games, nutshellgif $out -Recurse
+          Copy-Item bmp, games, nutshellgif $out -Recurse
+          New-Item -ItemType Directory -Force "$out\db", "$out\source" | Out-Null
+          Copy-Item source\cb_interface.h, source\enginedefs.h, source\dama.c, source\dama.def, source\damahelp.htm, source\simplech.c, source\simplech.def, source\simplechhelp.htm "$out\source"
+
+          # Verify the binary files stored in the repository, then copy them.
+          foreach ($dir in 'third_party\cake', 'third_party\db') {
+            foreach ($line in Get-Content "$dir\SHA256SUMS") {
+              $hash, $name = $line -split '\s+', 2
+              if ((Get-FileHash "$dir\$name").Hash -ne $hash) { throw "Checksum mismatch: $dir\$name" }
+            }
+          }
+          Copy-Item third_party\db\db* "$out\db"
           Copy-Item 'engines\simplech${{ matrix.suffix }}.dll', 'engines\dama${{ matrix.suffix }}.dll', source\simplechhelp.htm, source\damahelp.htm "$out\engines"
 
           if ('${{ matrix.arch }}' -eq 'x64') {
-            foreach ($line in Get-Content third_party\cake\SHA256SUMS) {
-              $hash, $name = $line -split '\s+', 2
-              if ((Get-FileHash "third_party\cake\$name").Hash -ne $hash) { throw "Checksum mismatch: $name" }
-            }
             Copy-Item third_party\cake\cake_189k.dll, third_party\cake\book.bin, third_party\cake\cake189.htm "$out\engines"
             # A fresh install of CheckerBoard loads cake64.dll by default.
             Copy-Item third_party\cake\cake_189k.dll "$out\engines\cake64.dll"
@@ -94,7 +103,46 @@ jobs:
           }
           if ([Native.Kernel]::GetProcAddress($handle, 'getmove') -eq [IntPtr]::Zero) { throw 'getmove is missing' }
 
-      - uses: actions/upload-artifact@v6
+      - name: Build installer
+        id: installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path CheckerBoard.h -Pattern '^\s*#define\s+VERSION\s+"([^"]+)"'
+          if (-not $match) { throw 'VERSION not found in CheckerBoard.h' }
+          $version = $match.Matches[0].Groups[1].Value
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install Inno Setup' }
+          }
+          & $iscc /Qp "/DBits=${{ matrix.bits }}" "/DAppVersion=$version" "/DSourceDir=$PWD\dist\CheckerBoard" "/O$PWD\installer" setup\ci.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+
+          $name = "CheckerBoardSetup${{ matrix.bits }}.$version.exe"
+          "path=installer/$name" >> $env:GITHUB_OUTPUT
+
+      - name: Test installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = "$env:RUNNER_TEMP\install-test"
+          $setup = Resolve-Path '${{ steps.installer.outputs.path }}'
+          $run = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$target" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "Installer exited with $($run.ExitCode)" }
+          foreach ($file in Get-ChildItem dist\CheckerBoard -Recurse -File) {
+            $relative = $file.FullName.Substring((Resolve-Path dist\CheckerBoard).Path.Length + 1)
+            if (-not (Test-Path "$target\$relative")) { throw "Not installed: $relative" }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.installer.outputs.path }}
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
         with:
           name: CheckerBoard-windows-${{ matrix.arch }}
           path: dist/
@@ -108,9 +156,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
+          pattern: CheckerBoard-windows-*
           path: artifacts
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: CheckerBoardSetup*
+          path: installers
+          merge-multiple: true
 
       - name: Zip and release
         env:
@@ -119,4 +174,4 @@ jobs:
           for dir in artifacts/*; do
             (cd "$dir" && zip -qr "../../$(basename "$dir").zip" .)
           done
-          gh release create "$GITHUB_REF_NAME" ./*.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+          gh release create "$GITHUB_REF_NAME" ./*.zip installers/*.exe --repo "$GITHUB_REPOSITORY" --generate-notes
